@@ -14,22 +14,19 @@ const CONFIG = {
   host: "articraft-uz.play.hosting",
   port: 25565,
   version: "1.21.11",
-  count: 1,
-  prefix: "keltka",
+  username: process.env.BOT_USERNAME || "GGyoutube5s",
+
+  // Render'da Environment Variables -> BOT_PASSWORD qo'ysangiz shuni ishlatadi
+  password: process.env.BOT_PASSWORD || "",
+  passwordSecret: process.env.PASSWORD_SECRET || "harvest-salt-2026",
 
   reconnectDelayMs: 25000,
   maxReconnectMs: 120000,
 
-  autoStrongPassword: true,
-  basePassword: "sulhrob11",
-  passwordSecret: "harvest-salt-2026",
-
-  // Xohlasangiz Render Environment Variables -> BOT_PASSWORD orqali ham berishingiz mumkin
-  envPassword: process.env.BOT_PASSWORD || "",
-
   authFallbackDelayMs: 2500,
-  authRetryDelayMs: 4500,
-  maxAuthAttempts: 4,
+  authRetryDelayMs: 5000,
+  maxRegisterAttempts: 2,
+  maxLoginAttempts: 3,
 
   autoMove: true,
   moveIntervalMinMs: 5000,
@@ -60,32 +57,26 @@ function formatReason(reason) {
   }
 }
 
-function makeStrongPassword(username) {
-  if (CONFIG.envPassword && CONFIG.envPassword.trim().length > 0) {
-    return CONFIG.envPassword.trim();
-  }
-  if (!CONFIG.autoStrongPassword) {
-    const tail = crypto
-      .createHmac("sha256", CONFIG.passwordSecret)
-      .update(username)
-      .digest("hex")
-      .slice(0, 6);
-    return `${CONFIG.basePassword}!${tail[0].toUpperCase()}${tail.slice(1)}#9`;
+function getPassword(username) {
+  if (CONFIG.password && CONFIG.password.trim().length >= 6) {
+    return CONFIG.password.trim();
   }
   const hash = crypto
     .createHmac("sha256", CONFIG.passwordSecret)
-    .update(`${CONFIG.host}:${username}`)
-    .digest("base64url");
-  return `Hv_${hash.slice(0, 10)}!a9Q`;
+    .update(`${CONFIG.host}:${username.toLowerCase()}`)
+    .digest("base64url")
+    .replace(/[^A-Za-z0-9]/g, "");
+  return `Gg_${hash.slice(0, 10)}9a`;
 }
 
 function loadState() {
   try {
     if (fs.existsSync(STATE_FILE)) {
-      return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+      if (parsed && typeof parsed === "object") return parsed;
     }
   } catch {}
-  return { registered: false };
+  return { users: {} };
 }
 
 function saveState(data) {
@@ -94,15 +85,25 @@ function saveState(data) {
   } catch {}
 }
 
-const username = `${CONFIG.prefix}001`;
-const password = makeStrongPassword(username);
+const username = CONFIG.username;
+const password = getPassword(username);
 const stateData = loadState();
+if (!stateData.users) stateData.users = {};
+
+const userKey = username.toLowerCase();
+const userState = stateData.users[userKey] || {
+  registered: false,
+  wrongPassword: false,
+};
+stateData.users[userKey] = userState;
+saveState(stateData);
 
 let bot = null;
 let status = "offline"; // offline | connecting | online | authed
-let authMode = stateData.registered ? "login" : "register";
-let authAttempts = 0;
-let lastAuthSentAt = 0;
+let authMode = userState.registered ? "login" : "register";
+let registerAttempts = 0;
+let loginAttempts = 0;
+let wrongPasswordLocked = Boolean(userState.wrongPassword);
 let reconnectAttempts = 0;
 let isStopping = false;
 
@@ -168,35 +169,50 @@ function scheduleWalk() {
 function scheduleAuthRetry() {
   if (authRetryTimer) clearTimeout(authRetryTimer);
   authRetryTimer = setTimeout(() => {
-    if (isStopping || !bot || status === "offline" || status === "authed") {
+    if (
+      isStopping ||
+      !bot ||
+      status === "offline" ||
+      status === "authed" ||
+      wrongPasswordLocked
+    ) {
       return;
     }
-    if (authAttempts < CONFIG.maxAuthAttempts) {
-      sendAuth(authMode, true);
+    if (authMode === "login" && loginAttempts < CONFIG.maxLoginAttempts) {
+      sendAuth("login");
+    } else if (
+      authMode === "register" &&
+      registerAttempts < CONFIG.maxRegisterAttempts
+    ) {
+      sendAuth("register");
     }
   }, CONFIG.authRetryDelayMs);
 }
 
-function sendAuth(mode, force = false) {
-  if (!bot || status === "offline" || status === "authed") return;
+function sendAuth(mode) {
+  if (
+    !bot ||
+    status === "offline" ||
+    status === "authed" ||
+    wrongPasswordLocked
+  )
+    return;
 
-  const now = Date.now();
-  if (!force && authAttempts > 0 && now - lastAuthSentAt < 2500) return;
-  if (authAttempts >= CONFIG.maxAuthAttempts && !force) return;
-
-  authMode = mode === "login" ? "login" : "register";
-  authAttempts++;
-  lastAuthSentAt = now;
-
-  if (authMode === "login") {
+  if (mode === "login") {
+    if (loginAttempts >= CONFIG.maxLoginAttempts) return;
+    authMode = "login";
+    loginAttempts++;
     bot.chat(`/login ${password}`);
     console.log(
-      `${C.gold}🔑 [${username}] /login yuborildi (#${authAttempts}).${C.reset}`,
+      `${C.gold}🔑 [${username}] /login yuborildi (#${loginAttempts}).${C.reset}`,
     );
   } else {
+    if (registerAttempts >= CONFIG.maxRegisterAttempts) return;
+    authMode = "register";
+    registerAttempts++;
     bot.chat(`/register ${password} ${password}`);
     console.log(
-      `${C.cyan}🔐 [${username}] /register yuborildi (#${authAttempts}).${C.reset}`,
+      `${C.cyan}🔐 [${username}] /register yuborildi (#${registerAttempts}).${C.reset}`,
     );
   }
 
@@ -226,9 +242,10 @@ function connectBot() {
   clearTimers();
 
   status = "connecting";
-  authAttempts = 0;
-  lastAuthSentAt = 0;
-  authMode = stateData.registered ? "login" : "register";
+  registerAttempts = 0;
+  loginAttempts = 0;
+  wrongPasswordLocked = Boolean(userState.wrongPassword);
+  authMode = userState.registered ? "login" : "register";
   let disconnected = false;
 
   const onDisconnect = (tag) => {
@@ -250,9 +267,20 @@ function connectBot() {
     reconnectAttempts = 0;
     console.log(`${C.green}✅ [${username}] serverga kirdi.${C.reset}`);
 
+    if (wrongPasswordLocked) {
+      console.log(
+        `${C.red}⚠️ [${username}] Avvalgi parol xato bo'lgan. BOT_PASSWORD ni yangilang yoki nikni o'zgartiring.${C.reset}`,
+      );
+      return;
+    }
+
     authTimer = setTimeout(() => {
-      if (status === "online" && authAttempts === 0) {
-        sendAuth(authMode, true);
+      if (
+        status === "online" &&
+        registerAttempts === 0 &&
+        loginAttempts === 0
+      ) {
+        sendAuth(authMode);
       }
     }, CONFIG.authFallbackDelayMs);
   });
@@ -265,62 +293,58 @@ function connectBot() {
 
     const lower = text.toLowerCase();
 
-    // Server allaqachon ro'yxatdan o'tgan desa -> darhol /login ga o'tish
+    if (
+      lower.includes("xato parol") ||
+      lower.includes("wrong password") ||
+      lower.includes("invalid password")
+    ) {
+      wrongPasswordLocked = true;
+      userState.wrongPassword = true;
+      saveState(stateData);
+      if (authRetryTimer) clearTimeout(authRetryTimer);
+      console.log(
+        `${C.red}🛑 [${username}] Xato parol! Qayta urunish to'xtatildi.${C.reset}`,
+      );
+      return;
+    }
+
     if (
       lower.includes("allaqachon ro'yxatdan") ||
       lower.includes("already registered") ||
       lower.includes("already taken")
     ) {
-      stateData.registered = true;
+      userState.registered = true;
+      userState.wrongPassword = false;
+      wrongPasswordLocked = false;
       saveState(stateData);
       authMode = "login";
-      if (authTimer) {
-        clearTimeout(authTimer);
-        authTimer = null;
-      }
-      setTimeout(() => sendAuth("login", true), 800);
+      if (authTimer) clearTimeout(authTimer);
+      setTimeout(() => sendAuth("login"), 900);
       return;
     }
 
-    // Noto'g'ri parol kelsa (cheklangan urinish bilan qayta urinmaslik uchun)
-    if (
-      lower.includes("noto'g'ri parol") ||
-      lower.includes("wrong password") ||
-      lower.includes("invalid password")
-    ) {
-      console.log(
-        `${C.red}⚠️ [${username}] Parol mos kelmadi. Parolni tekshiring!${C.reset}`,
-      );
-      if (authRetryTimer) {
-        clearTimeout(authRetryTimer);
-        authRetryTimer = null;
-      }
-      return;
-    }
-
-    if (
-      status !== "authed" &&
-      (lower.includes("/login") || lower.includes("login"))
-    ) {
-      authMode = "login";
-      if (authAttempts === 0 || Date.now() - lastAuthSentAt > 4000) {
-        sendAuth("login", true);
-      }
-    } else if (
-      status !== "authed" &&
-      (lower.includes("/register") || lower.includes("register"))
-    ) {
-      if (!stateData.registered) {
-        authMode = "register";
-        if (authAttempts === 0 || Date.now() - lastAuthSentAt > 4000) {
-          sendAuth("register", true);
+    if (status !== "authed" && !wrongPasswordLocked) {
+      if (lower.includes("/login") || lower.includes("login")) {
+        authMode = "login";
+        if (loginAttempts === 0) sendAuth("login");
+      } else if (lower.includes("/register") || lower.includes("register")) {
+        if (
+          !userState.registered &&
+          registerAttempts < CONFIG.maxRegisterAttempts
+        ) {
+          authMode = "register";
+          if (registerAttempts === 0) sendAuth("register");
+        } else {
+          authMode = "login";
+          if (loginAttempts === 0) sendAuth("login");
         }
-      } else {
-        sendAuth("login", true);
       }
-    } else if (
+    }
+
+    if (
       lower.includes("muvaffaqiyat") ||
       lower.includes("kirdingiz") ||
+      lower.includes("ro'yxatdan o'tdingiz") ||
       lower.includes("logged in") ||
       lower.includes("registered") ||
       lower.includes("successful") ||
@@ -328,14 +352,13 @@ function connectBot() {
     ) {
       if (status !== "authed") {
         status = "authed";
-        stateData.registered = true;
+        userState.registered = true;
+        userState.wrongPassword = false;
+        wrongPasswordLocked = false;
         saveState(stateData);
-        if (authRetryTimer) {
-          clearTimeout(authRetryTimer);
-          authRetryTimer = null;
-        }
+        if (authRetryTimer) clearTimeout(authRetryTimer);
         console.log(
-          `${C.green}🔓 [${username}] avtorizatsiya yakunlandi, AFK harakat boshlandi.${C.reset}`,
+          `${C.green}🔓 [${username}] avtorizatsiya muvaffaqiyatli! AFK yurish boshlandi.${C.reset}`,
         );
         scheduleWalk();
       }
@@ -363,7 +386,7 @@ function startCLI() {
   });
 
   console.log(
-    `Bot: ${username} | Buyruqlar: status, say <matn>, move <on|off>, password, restart, stop`,
+    `Bot: ${username} | Buyruqlar: status, say <matn>, move <on|off>, password, unlock, restart, stop`,
   );
   rl.prompt();
 
@@ -379,7 +402,9 @@ function startCLI() {
           username,
           status,
           authMode,
-          authAttempts,
+          registerAttempts,
+          loginAttempts,
+          wrongPasswordLocked,
           reconnectAttempts,
           autoMove: CONFIG.autoMove,
         });
@@ -403,6 +428,14 @@ function startCLI() {
       case "password":
         console.log(`${username} -> ${password}`);
         break;
+      case "unlock":
+        userState.wrongPassword = false;
+        wrongPasswordLocked = false;
+        saveState(stateData);
+        loginAttempts = 0;
+        registerAttempts = 0;
+        sendAuth(authMode);
+        break;
       case "restart":
         bot?.end();
         break;
@@ -424,7 +457,7 @@ http
   .createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     res.end(
-      `Bot: ${username} | Holat: ${status} | Rejim: ${authMode} | Urinish: ${authAttempts}`,
+      `Bot: ${username} | Holat: ${status} | Rejim: ${authMode} | Reg: ${registerAttempts} | Login: ${loginAttempts} | Lock: ${wrongPasswordLocked}`,
     );
   })
   .listen(PORT, () => {
