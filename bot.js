@@ -24,7 +24,13 @@ const CONFIG = {
   basePassword: "sulhrob11",
   passwordSecret: "harvest-salt-2026",
 
-  authFallbackDelayMs: 3000,
+  // Xohlasangiz Render Environment Variables -> BOT_PASSWORD orqali ham berishingiz mumkin
+  envPassword: process.env.BOT_PASSWORD || "",
+
+  authFallbackDelayMs: 2500,
+  authRetryDelayMs: 4500,
+  maxAuthAttempts: 4,
+
   autoMove: true,
   moveIntervalMinMs: 5000,
   moveIntervalMaxMs: 12000,
@@ -55,6 +61,9 @@ function formatReason(reason) {
 }
 
 function makeStrongPassword(username) {
+  if (CONFIG.envPassword && CONFIG.envPassword.trim().length > 0) {
+    return CONFIG.envPassword.trim();
+  }
   if (!CONFIG.autoStrongPassword) {
     const tail = crypto
       .createHmac("sha256", CONFIG.passwordSecret)
@@ -90,21 +99,36 @@ const password = makeStrongPassword(username);
 const stateData = loadState();
 
 let bot = null;
-let status = "offline";
-let authSent = false;
+let status = "offline"; // offline | connecting | online | authed
+let authMode = stateData.registered ? "login" : "register";
+let authAttempts = 0;
+let lastAuthSentAt = 0;
 let reconnectAttempts = 0;
 let isStopping = false;
+
 let moveTimer = null;
 let walkStopTimer = null;
 let reconnectTimer = null;
 let authTimer = null;
+let authRetryTimer = null;
 let lastChatAt = 0;
 
 function clearTimers() {
-  for (const t of [moveTimer, walkStopTimer, reconnectTimer, authTimer]) {
+  for (const t of [
+    moveTimer,
+    walkStopTimer,
+    reconnectTimer,
+    authTimer,
+    authRetryTimer,
+  ]) {
     if (t) clearTimeout(t);
   }
-  moveTimer = walkStopTimer = reconnectTimer = authTimer = null;
+  moveTimer =
+    walkStopTimer =
+    reconnectTimer =
+    authTimer =
+    authRetryTimer =
+      null;
 }
 
 function scheduleWalk() {
@@ -141,16 +165,42 @@ function scheduleWalk() {
   moveTimer = setTimeout(tick, 3000);
 }
 
-function sendAuth(mode) {
-  if (authSent || !bot || status === "offline") return;
-  authSent = true;
-  if (mode === "login") {
+function scheduleAuthRetry() {
+  if (authRetryTimer) clearTimeout(authRetryTimer);
+  authRetryTimer = setTimeout(() => {
+    if (isStopping || !bot || status === "offline" || status === "authed") {
+      return;
+    }
+    if (authAttempts < CONFIG.maxAuthAttempts) {
+      sendAuth(authMode, true);
+    }
+  }, CONFIG.authRetryDelayMs);
+}
+
+function sendAuth(mode, force = false) {
+  if (!bot || status === "offline" || status === "authed") return;
+
+  const now = Date.now();
+  if (!force && authAttempts > 0 && now - lastAuthSentAt < 2500) return;
+  if (authAttempts >= CONFIG.maxAuthAttempts && !force) return;
+
+  authMode = mode === "login" ? "login" : "register";
+  authAttempts++;
+  lastAuthSentAt = now;
+
+  if (authMode === "login") {
     bot.chat(`/login ${password}`);
-    console.log(`${C.gold}🔑 [${username}] /login yuborildi.${C.reset}`);
+    console.log(
+      `${C.gold}🔑 [${username}] /login yuborildi (#${authAttempts}).${C.reset}`,
+    );
   } else {
     bot.chat(`/register ${password} ${password}`);
-    console.log(`${C.cyan}🔐 [${username}] /register yuborildi.${C.reset}`);
+    console.log(
+      `${C.cyan}🔐 [${username}] /register yuborildi (#${authAttempts}).${C.reset}`,
+    );
   }
+
+  scheduleAuthRetry();
 }
 
 function scheduleReconnect(reasonTag) {
@@ -176,7 +226,9 @@ function connectBot() {
   clearTimers();
 
   status = "connecting";
-  authSent = false;
+  authAttempts = 0;
+  lastAuthSentAt = 0;
+  authMode = stateData.registered ? "login" : "register";
   let disconnected = false;
 
   const onDisconnect = (tag) => {
@@ -199,8 +251,8 @@ function connectBot() {
     console.log(`${C.green}✅ [${username}] serverga kirdi.${C.reset}`);
 
     authTimer = setTimeout(() => {
-      if (!authSent && status === "online") {
-        sendAuth(stateData.registered ? "login" : "register");
+      if (status === "online" && authAttempts === 0) {
+        sendAuth(authMode, true);
       }
     }, CONFIG.authFallbackDelayMs);
   });
@@ -212,24 +264,81 @@ function connectBot() {
       console.log(`${C.gray}[${username}] ${text}${C.reset}`);
 
     const lower = text.toLowerCase();
-    if (!authSent && (lower.includes("/login") || lower.includes("login"))) {
-      sendAuth("login");
+
+    // Server allaqachon ro'yxatdan o'tgan desa -> darhol /login ga o'tish
+    if (
+      lower.includes("allaqachon ro'yxatdan") ||
+      lower.includes("already registered") ||
+      lower.includes("already taken")
+    ) {
+      stateData.registered = true;
+      saveState(stateData);
+      authMode = "login";
+      if (authTimer) {
+        clearTimeout(authTimer);
+        authTimer = null;
+      }
+      setTimeout(() => sendAuth("login", true), 800);
+      return;
+    }
+
+    // Noto'g'ri parol kelsa (cheklangan urinish bilan qayta urinmaslik uchun)
+    if (
+      lower.includes("noto'g'ri parol") ||
+      lower.includes("wrong password") ||
+      lower.includes("invalid password")
+    ) {
+      console.log(
+        `${C.red}⚠️ [${username}] Parol mos kelmadi. Parolni tekshiring!${C.reset}`,
+      );
+      if (authRetryTimer) {
+        clearTimeout(authRetryTimer);
+        authRetryTimer = null;
+      }
+      return;
+    }
+
+    if (
+      status !== "authed" &&
+      (lower.includes("/login") || lower.includes("login"))
+    ) {
+      authMode = "login";
+      if (authAttempts === 0 || Date.now() - lastAuthSentAt > 4000) {
+        sendAuth("login", true);
+      }
     } else if (
-      !authSent &&
+      status !== "authed" &&
       (lower.includes("/register") || lower.includes("register"))
     ) {
-      sendAuth("register");
+      if (!stateData.registered) {
+        authMode = "register";
+        if (authAttempts === 0 || Date.now() - lastAuthSentAt > 4000) {
+          sendAuth("register", true);
+        }
+      } else {
+        sendAuth("login", true);
+      }
     } else if (
       lower.includes("muvaffaqiyat") ||
       lower.includes("kirdingiz") ||
       lower.includes("logged in") ||
       lower.includes("registered") ||
-      lower.includes("successful")
+      lower.includes("successful") ||
+      lower.includes("successfully")
     ) {
-      status = "authed";
-      stateData.registered = true;
-      saveState(stateData);
-      scheduleWalk();
+      if (status !== "authed") {
+        status = "authed";
+        stateData.registered = true;
+        saveState(stateData);
+        if (authRetryTimer) {
+          clearTimeout(authRetryTimer);
+          authRetryTimer = null;
+        }
+        console.log(
+          `${C.green}🔓 [${username}] avtorizatsiya yakunlandi, AFK harakat boshlandi.${C.reset}`,
+        );
+        scheduleWalk();
+      }
     }
   });
 
@@ -269,6 +378,8 @@ function startCLI() {
         console.log({
           username,
           status,
+          authMode,
+          authAttempts,
           reconnectAttempts,
           autoMove: CONFIG.autoMove,
         });
@@ -312,7 +423,9 @@ const PORT = process.env.PORT || 3000;
 http
   .createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end(`Bot: ${username} | Holat: ${status}`);
+    res.end(
+      `Bot: ${username} | Holat: ${status} | Rejim: ${authMode} | Urinish: ${authAttempts}`,
+    );
   })
   .listen(PORT, () => {
     console.log(`HTTP server ${PORT}-portda yondi.`);
